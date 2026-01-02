@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -20,6 +22,9 @@ import (
 	"github.com/miekg/dns"
 	"github.com/redis/go-redis/v9"
 )
+
+//go:embed static/*
+var staticFiles embed.FS
 
 type BalancingStrategy string
 
@@ -38,7 +43,7 @@ type Server struct {
 
 type DNSRecord struct {
 	Domain   string            `json:"domain"`
-	Type     string            `json:"type"` // A или AAAA
+	Type     string            `json:"type"`
 	Servers  []Server          `json:"servers"`
 	Strategy BalancingStrategy `json:"strategy"`
 	Updated  time.Time         `json:"updated"`
@@ -264,11 +269,66 @@ func NewAPIServer(redis *RedisClient) *APIServer {
 }
 
 func (api *APIServer) setupRoutes() {
-	api.router.HandleFunc("/api/v1/records", api.CreateRecord).Methods("POST")
-	api.router.HandleFunc("/api/v1/records/{domain}/{type}", api.GetRecord).Methods("GET")
-	api.router.HandleFunc("/api/v1/records/{domain}/{type}", api.UpdateRecord).Methods("PUT")
-	api.router.HandleFunc("/api/v1/records/{domain}/{type}", api.DeleteRecord).Methods("DELETE")
-	api.router.HandleFunc("/api/v1/health", api.UpdateHealth).Methods("POST")
+	// API routes
+	apiRouter := api.router.PathPrefix("/api/v1").Subrouter()
+	apiRouter.HandleFunc("/records", api.CreateRecord).Methods("POST")
+	apiRouter.HandleFunc("/records", api.ListRecords).Methods("GET")
+	apiRouter.HandleFunc("/records/{domain}/{type}", api.GetRecord).Methods("GET")
+	apiRouter.HandleFunc("/records/{domain}/{type}", api.UpdateRecord).Methods("PUT")
+	apiRouter.HandleFunc("/records/{domain}/{type}", api.DeleteRecord).Methods("DELETE")
+	apiRouter.HandleFunc("/health", api.UpdateHealth).Methods("POST")
+
+	// Serve static files (web interface)
+	staticFS, _ := fs.Sub(staticFiles, "static")
+	api.router.PathPrefix("/").Handler(http.FileServer(http.FS(staticFS)))
+}
+
+func (api *APIServer) ListRecords(w http.ResponseWriter, r *http.Request) {
+	var allKeys []string
+
+	// Получаем все ключи со всех нод кластера
+	err := api.redis.client.ForEachMaster(api.redis.ctx, func(ctx context.Context, client *redis.Client) error {
+		keys, err := client.Keys(ctx, "dns:*").Result()
+		if err != nil {
+			return err
+		}
+		allKeys = append(allKeys, keys...)
+		return nil
+	})
+
+	if err != nil {
+		log.Printf("Error getting keys from cluster: %v", err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	var records []DNSRecord
+	seen := make(map[string]bool)
+
+	for _, key := range allKeys {
+		// Избегаем дубликатов
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+
+		data, err := api.redis.client.Get(api.redis.ctx, key).Result()
+		if err != nil {
+			log.Printf("Error getting key %s: %v", key, err)
+			continue
+		}
+
+		var record DNSRecord
+		if err := json.Unmarshal([]byte(data), &record); err != nil {
+			log.Printf("Error unmarshaling record %s: %v", key, err)
+			continue
+		}
+		records = append(records, record)
+	}
+
+	log.Printf("Found %d records across cluster", len(records))
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(records)
 }
 
 func (api *APIServer) CreateRecord(w http.ResponseWriter, r *http.Request) {
@@ -283,6 +343,7 @@ func (api *APIServer) CreateRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	json.NewEncoder(w).Encode(record)
 }
@@ -298,6 +359,7 @@ func (api *APIServer) GetRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(record)
 }
 
@@ -320,6 +382,7 @@ func (api *APIServer) UpdateRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(record)
 }
 
@@ -343,6 +406,7 @@ func (api *APIServer) UpdateHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(map[string]string{"status": "updated"})
 }
@@ -369,6 +433,7 @@ func (api *APIServer) StartTLS(addr, certFile, keyFile, caFile string) error {
 	}
 
 	log.Printf("Starting API server with mTLS on %s", addr)
+	log.Printf("Web interface available at https://localhost:8443/")
 	return server.ListenAndServeTLS(certFile, keyFile)
 }
 
@@ -413,6 +478,7 @@ func (api *APIServer) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		log.Printf("Authenticated client: %s", clientDN)
 		next.ServeHTTP(w, r)
 	})
 }
